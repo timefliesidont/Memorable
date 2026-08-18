@@ -16,13 +16,11 @@ Implemented:
 - Catch2-based correctness tests through CMake FetchContent.
 - Baseline `my_malloc` / `my_free` API.
 - Baseline mmap/VirtualAlloc-backed bump allocator.
+- Small-object size-class lookup, slab refill, allocation, free, and reuse.
 - Early stats hooks for tests and later benchmarks.
 
 Planned:
 
-- Segregated small-object size classes: 16, 32, 64, 128, 256, 512, 1024, and 2048 bytes.
-- Per-class slabs carved into fixed-size blocks.
-- Free-list reuse for small allocations.
 - Large-object boundary tags and address-ordered coalescing free list.
 - Benchmark harness against system `malloc`.
 

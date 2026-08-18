@@ -1,6 +1,7 @@
 #include "memorable/allocator.h"
 
 #include <algorithm>
+#include <array>
 #include <climits>
 #include <cstdint>
 #include <limits>
@@ -49,6 +50,11 @@ struct SmallClassState {
   std::size_t slab_count = 0;
 };
 
+struct SmallOwner {
+  SmallSlabHeader* slab = nullptr;
+  std::uintptr_t slot_address = 0;
+};
+
 BumpArena g_arena;
 std::array<SmallClassState, memorable::kSmallSizeClassCount> g_small_classes;
 std::mutex g_allocator_mutex;
@@ -94,6 +100,45 @@ std::size_t small_slot_size(std::size_t class_index) noexcept {
   return align_up(kSmallUserOffset + memorable::kSmallSizeClasses[class_index], kAlignment);
 }
 
+std::uintptr_t small_slab_slot_start(SmallSlabHeader* slab) noexcept {
+  const std::uintptr_t raw_slot_start = reinterpret_cast<std::uintptr_t>(slab) + sizeof(SmallSlabHeader);
+  return align_up(raw_slot_start, kAlignment);
+}
+
+SmallOwner find_small_owner(void* ptr) noexcept {
+  if (ptr == nullptr) {
+    return {};
+  }
+
+  const std::uintptr_t user_address = reinterpret_cast<std::uintptr_t>(ptr);
+  if (user_address < kSmallUserOffset) {
+    return {};
+  }
+
+  const std::uintptr_t slot_address = user_address - kSmallUserOffset;
+  for (SmallClassState& state : g_small_classes) {
+    for (SmallSlabHeader* slab = state.slabs; slab != nullptr; slab = slab->next) {
+      const std::uintptr_t slab_start = reinterpret_cast<std::uintptr_t>(slab);
+      const std::uintptr_t slab_end = slab_start + kSmallSlabSize;
+      if (slot_address < slab_start || slot_address >= slab_end) {
+        continue;
+      }
+
+      const std::uintptr_t slot_start = small_slab_slot_start(slab);
+      const std::size_t slot_size = small_slot_size(slab->class_index);
+      if (slot_address < slot_start || slot_address + slot_size > slab_end) {
+        return {};
+      }
+      if ((slot_address - slot_start) % slot_size != 0) {
+        return {};
+      }
+      return SmallOwner{slab, slot_address};
+    }
+  }
+
+  return {};
+}
+
 void reset_small_classes() noexcept {
   for (SmallClassState& state : g_small_classes) {
     SmallSlabHeader* slab = state.slabs;
@@ -118,9 +163,8 @@ bool refill_small_class_locked(std::size_t class_index) noexcept {
 
   auto* slab = static_cast<SmallSlabHeader*>(memory);
   const std::size_t slot_size = small_slot_size(class_index);
-  const std::size_t raw_slot_start = reinterpret_cast<std::uintptr_t>(slab) + sizeof(SmallSlabHeader);
-  const std::size_t slot_start = align_up(raw_slot_start, kAlignment);
-  const std::size_t slab_end = reinterpret_cast<std::uintptr_t>(slab) + kSmallSlabSize;
+  const std::uintptr_t slot_start = small_slab_slot_start(slab);
+  const std::uintptr_t slab_end = reinterpret_cast<std::uintptr_t>(slab) + kSmallSlabSize;
 
   if (slot_start == 0 || slot_start >= slab_end || slot_size == 0) {
     os_release(memory, kSmallSlabSize);
@@ -148,6 +192,28 @@ bool refill_small_class_locked(std::size_t class_index) noexcept {
   state.free_count += slot_count;
   state.slab_count += 1;
   return true;
+}
+
+void* allocate_small_locked(std::size_t size) noexcept {
+  const std::size_t class_index = memorable::my_small_size_class_index(size);
+  if (class_index == memorable::kInvalidSizeClass) {
+    return nullptr;
+  }
+
+  SmallClassState& state = g_small_classes[class_index];
+  if (state.free_list == nullptr && !refill_small_class_locked(class_index)) {
+    return nullptr;
+  }
+
+  FreeSlot* slot = state.free_list;
+  state.free_list = slot->next;
+  state.free_count -= 1;
+
+  auto* header = reinterpret_cast<std::uint64_t*>(reinterpret_cast<std::byte*>(slot) + kSmallHeaderOffset);
+  *header = static_cast<std::uint64_t>(class_index);
+  g_arena.requested_bytes += size;
+  g_arena.allocation_count += 1;
+  return reinterpret_cast<std::byte*>(slot) + kSmallUserOffset;
 }
 
 void* os_reserve(std::size_t size) noexcept {
@@ -204,6 +270,10 @@ extern "C" void* my_malloc(std::size_t size) noexcept {
   }
 
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  if (size <= kMaxSmallSizeClass) {
+    return allocate_small_locked(size);
+  }
+
   if (!ensure_arena()) {
     return nullptr;
   }
@@ -228,7 +298,27 @@ extern "C" void* my_malloc(std::size_t size) noexcept {
 }
 
 extern "C" void my_free(void* ptr) noexcept {
-  (void)ptr;
+  if (ptr == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  const SmallOwner owner = find_small_owner(ptr);
+  if (owner.slab == nullptr) {
+    return;
+  }
+
+  auto* header = reinterpret_cast<std::uint64_t*>(static_cast<std::byte*>(ptr) - sizeof(std::uint64_t));
+  const std::size_t class_index = static_cast<std::size_t>(*header);
+  if (class_index != owner.slab->class_index || class_index >= memorable::kSmallSizeClassCount) {
+    return;
+  }
+
+  SmallClassState& state = g_small_classes[class_index];
+  auto* slot = reinterpret_cast<FreeSlot*>(owner.slot_address);
+  slot->next = state.free_list;
+  state.free_list = slot;
+  state.free_count += 1;
 }
 
 namespace memorable {
@@ -275,8 +365,13 @@ std::size_t my_allocator_small_slab_count_for_testing(std::size_t class_index) n
 
 AllocatorStats my_allocator_stats() noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  std::size_t small_mapped_bytes = 0;
+  for (const SmallClassState& state : g_small_classes) {
+    small_mapped_bytes += state.slab_count * kSmallSlabSize;
+  }
+
   return AllocatorStats{
-      g_arena.size,
+      g_arena.size + small_mapped_bytes,
       g_arena.offset,
       g_arena.requested_bytes,
       g_arena.allocation_count,

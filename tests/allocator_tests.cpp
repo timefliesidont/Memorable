@@ -34,7 +34,7 @@ TEST_CASE("my_malloc returns writable 16-byte aligned memory") {
   my_free(ptr);
 }
 
-TEST_CASE("my_malloc returns distinct bump allocations") {
+TEST_CASE("my_malloc returns distinct live small allocations") {
   memorable::my_allocator_reset_for_testing();
 
   void* first = my_malloc(32);
@@ -43,15 +43,14 @@ TEST_CASE("my_malloc returns distinct bump allocations") {
   REQUIRE(first != nullptr);
   REQUIRE(second != nullptr);
   REQUIRE(first != second);
-  REQUIRE(static_cast<std::byte*>(second) > static_cast<std::byte*>(first));
 }
 
-TEST_CASE("my_free is a no-op in the baseline bump allocator") {
+TEST_CASE("my_free remains a no-op for large bump allocations") {
   memorable::my_allocator_reset_for_testing();
 
-  void* first = my_malloc(64);
+  void* first = my_malloc(4096);
   my_free(first);
-  void* second = my_malloc(64);
+  void* second = my_malloc(4096);
 
   REQUIRE(first != nullptr);
   REQUIRE(second != nullptr);
@@ -72,15 +71,15 @@ TEST_CASE("allocator stats expose baseline arena behavior") {
   ptrs.reserve(kAllocations);
 
   for (std::size_t i = 0; i < kAllocations; ++i) {
-    ptrs.push_back(my_malloc(24));
+    ptrs.push_back(my_malloc(4096));
     REQUIRE(ptrs.back() != nullptr);
   }
 
   const memorable::AllocatorStats stats = memorable::my_allocator_stats();
   REQUIRE(stats.mapped_bytes == 64 * 1024 * 1024);
   REQUIRE(stats.allocation_count == kAllocations);
-  REQUIRE(stats.requested_bytes == kAllocations * 24);
-  REQUIRE(stats.bump_offset >= kAllocations * 24);
+  REQUIRE(stats.requested_bytes == kAllocations * 4096);
+  REQUIRE(stats.bump_offset >= kAllocations * 4096);
 }
 
 TEST_CASE("small size-class lookup maps requests to doubling classes") {
@@ -188,4 +187,67 @@ TEST_CASE("small slab refill rejects invalid classes") {
           0);
   REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(
               memorable::kSmallSizeClassCount) == 0);
+}
+
+TEST_CASE("my_malloc routes small allocations through size-class slabs") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::size_t request_size = 24;
+  constexpr std::size_t class_index = 1;
+
+  void* ptr = my_malloc(request_size);
+  REQUIRE(ptr != nullptr);
+  REQUIRE(is_aligned(ptr, 16));
+
+  std::memset(ptr, 0xCD, request_size);
+  REQUIRE(memorable::my_allocator_small_slab_count_for_testing(class_index) == 1);
+  REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(class_index) > 0);
+
+  const memorable::AllocatorStats stats = memorable::my_allocator_stats();
+  REQUIRE(stats.allocation_count == 1);
+  REQUIRE(stats.requested_bytes == request_size);
+  REQUIRE(stats.mapped_bytes == 1024 * 1024);
+}
+
+TEST_CASE("my_free returns small allocations to the owning class") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::size_t request_size = 24;
+  constexpr std::size_t class_index = 1;
+
+  void* ptr = my_malloc(request_size);
+  REQUIRE(ptr != nullptr);
+  const std::size_t free_after_alloc =
+      memorable::my_allocator_small_free_block_count_for_testing(class_index);
+
+  my_free(ptr);
+
+  REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(class_index) ==
+          free_after_alloc + 1);
+}
+
+TEST_CASE("small free-list reuses the most recently freed block") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* first = my_malloc(64);
+  REQUIRE(first != nullptr);
+  my_free(first);
+
+  void* second = my_malloc(64);
+  REQUIRE(second == first);
+}
+
+TEST_CASE("small allocation reuse stays within size classes") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* small = my_malloc(24);
+  void* larger = my_malloc(200);
+  REQUIRE(small != nullptr);
+  REQUIRE(larger != nullptr);
+
+  my_free(small);
+  my_free(larger);
+
+  REQUIRE(my_malloc(24) == small);
+  REQUIRE(my_malloc(200) == larger);
 }
