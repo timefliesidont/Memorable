@@ -435,14 +435,18 @@ TEST_CASE("large free list remains address ordered regardless of free order") {
   void* first = my_malloc(4096);
   void* second = my_malloc(4096);
   void* third = my_malloc(4096);
+  void* fourth = my_malloc(4096);
+  void* fifth = my_malloc(4096);
 
   REQUIRE(first != nullptr);
   REQUIRE(second != nullptr);
   REQUIRE(third != nullptr);
+  REQUIRE(fourth != nullptr);
+  REQUIRE(fifth != nullptr);
 
-  my_free(third);
+  my_free(fifth);
   my_free(first);
-  my_free(second);
+  my_free(third);
 
   REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 3);
   REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
@@ -465,4 +469,82 @@ TEST_CASE("large allocation splits an oversized free block for reuse") {
   REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
   REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 2);
   REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
+}
+
+TEST_CASE("large free coalesces with the right neighbor") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* first = my_malloc(4096);
+  void* second = my_malloc(4096);
+  void* guard = my_malloc(4096);
+
+  REQUIRE(first != nullptr);
+  REQUIRE(second != nullptr);
+  REQUIRE(guard != nullptr);
+
+  my_free(second);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+
+  my_free(first);
+
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+  REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 2);
+  REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
+
+  void* combined = my_malloc(8192);
+  REQUIRE(combined == first);
+  REQUIRE(memorable::my_allocator_large_payload_capacity_for_testing(combined) >= 8192);
+}
+
+TEST_CASE("large free coalesces with the left neighbor") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* first = my_malloc(4096);
+  void* second = my_malloc(4096);
+  void* guard = my_malloc(4096);
+
+  REQUIRE(first != nullptr);
+  REQUIRE(second != nullptr);
+  REQUIRE(guard != nullptr);
+
+  my_free(first);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+
+  my_free(second);
+
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+  REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 2);
+  REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
+
+  void* combined = my_malloc(8192);
+  REQUIRE(combined == first);
+  REQUIRE(memorable::my_allocator_large_payload_capacity_for_testing(combined) >= 8192);
+}
+
+TEST_CASE("large free coalesces with both neighbors") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* first = my_malloc(4096);
+  void* second = my_malloc(4096);
+  void* third = my_malloc(4096);
+  void* guard = my_malloc(4096);
+
+  REQUIRE(first != nullptr);
+  REQUIRE(second != nullptr);
+  REQUIRE(third != nullptr);
+  REQUIRE(guard != nullptr);
+
+  my_free(first);
+  my_free(third);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 2);
+
+  my_free(second);
+
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+  REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 2);
+  REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
+
+  void* combined = my_malloc(12 * 1024);
+  REQUIRE(combined == first);
+  REQUIRE(memorable::my_allocator_large_payload_capacity_for_testing(combined) >= 12 * 1024);
 }

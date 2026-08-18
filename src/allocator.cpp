@@ -123,6 +123,10 @@ std::size_t large_block_size(const LargeBlockHeader* header) noexcept {
   return header->size_and_flags & ~static_cast<std::size_t>(kAlignment - 1);
 }
 
+std::size_t large_payload_capacity(const LargeBlockHeader* header) noexcept {
+  return large_block_size(header) - sizeof(LargeBlockHeader) - sizeof(LargeBlockFooter);
+}
+
 bool large_block_is_allocated(const LargeBlockHeader* header) noexcept {
   return (header->size_and_flags & kLargeAllocatedFlag) != 0;
 }
@@ -218,6 +222,65 @@ LargeBlockHeader* find_large_free_block(std::size_t needed_block_size) noexcept 
     }
   }
   return nullptr;
+}
+
+LargeBlockHeader* right_large_neighbor(LargeBlockHeader* block) noexcept {
+  auto* neighbor = reinterpret_cast<LargeBlockHeader*>(reinterpret_cast<std::byte*>(block) +
+                                                       large_block_size(block));
+  if (g_arena.base == nullptr || reinterpret_cast<std::byte*>(neighbor) >= g_arena.base + g_arena.offset) {
+    return nullptr;
+  }
+  if (large_block_size(neighbor) < min_large_block_size()) {
+    return nullptr;
+  }
+  return neighbor;
+}
+
+LargeBlockHeader* left_large_neighbor(LargeBlockHeader* block) noexcept {
+  if (g_arena.base == nullptr || reinterpret_cast<std::byte*>(block) == g_arena.base) {
+    return nullptr;
+  }
+
+  auto* footer =
+      reinterpret_cast<LargeBlockFooter*>(reinterpret_cast<std::byte*>(block) -
+                                          sizeof(LargeBlockFooter));
+  const std::size_t left_size = footer->size_and_flags & ~static_cast<std::size_t>(kAlignment - 1);
+  if (left_size < min_large_block_size()) {
+    return nullptr;
+  }
+
+  auto* neighbor =
+      reinterpret_cast<LargeBlockHeader*>(reinterpret_cast<std::byte*>(block) - left_size);
+  if (reinterpret_cast<std::byte*>(neighbor) < g_arena.base ||
+      reinterpret_cast<std::byte*>(neighbor) + left_size != reinterpret_cast<std::byte*>(block)) {
+    return nullptr;
+  }
+  return neighbor;
+}
+
+LargeBlockHeader* coalesce_large_block_locked(LargeBlockHeader* block) noexcept {
+  std::size_t merged_size = large_block_size(block);
+  LargeBlockHeader* merged = block;
+  std::size_t merged_neighbor_count = 0;
+
+  LargeBlockHeader* left = left_large_neighbor(block);
+  if (left != nullptr && !large_block_is_allocated(left)) {
+    remove_large_free_block_locked(left);
+    merged = left;
+    merged_size += large_block_size(left);
+    merged_neighbor_count += 1;
+  }
+
+  LargeBlockHeader* right = right_large_neighbor(block);
+  if (right != nullptr && !large_block_is_allocated(right)) {
+    remove_large_free_block_locked(right);
+    merged_size += large_block_size(right);
+    merged_neighbor_count += 1;
+  }
+
+  write_large_boundary_tags(merged, merged_size, 0, false);
+  g_large_block_count -= merged_neighbor_count;
+  return merged;
 }
 
 std::uintptr_t small_slab_slot_start(SmallSlabHeader* slab) noexcept {
@@ -469,7 +532,7 @@ extern "C" void my_free(void* ptr) noexcept {
     LargeBlockHeader* header = large_header_from_payload(ptr);
     if (header != nullptr && large_block_is_allocated(header)) {
       write_large_boundary_tags(header, large_block_size(header), header->requested_size, false);
-      insert_large_free_block_locked(header);
+      insert_large_free_block_locked(coalesce_large_block_locked(header));
     }
     return;
   }
@@ -559,6 +622,15 @@ std::size_t my_allocator_large_block_size_for_testing(void* ptr) noexcept {
     return 0;
   }
   return large_block_size(header);
+}
+
+std::size_t my_allocator_large_payload_capacity_for_testing(void* ptr) noexcept {
+  std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  LargeBlockHeader* header = large_header_from_payload(ptr);
+  if (header == nullptr) {
+    return 0;
+  }
+  return large_payload_capacity(header);
 }
 
 bool my_allocator_large_block_is_free_for_testing(void* ptr) noexcept {

@@ -42,6 +42,7 @@ std::size_t my_allocator_large_block_count_for_testing() noexcept;
 std::size_t my_allocator_large_free_block_count_for_testing() noexcept;
 bool my_allocator_large_free_list_is_address_ordered_for_testing() noexcept;
 std::size_t my_allocator_large_block_size_for_testing(void* ptr) noexcept;
+std::size_t my_allocator_large_payload_capacity_for_testing(void* ptr) noexcept;
 bool my_allocator_large_block_is_free_for_testing(void* ptr) noexcept;
 AllocatorStats my_allocator_stats() noexcept;
 void my_allocator_reset_for_testing() noexcept;
