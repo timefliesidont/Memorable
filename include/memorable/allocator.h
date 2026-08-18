@@ -38,6 +38,9 @@ std::size_t my_small_size_class_block_size(std::size_t class_index) noexcept;
 bool my_allocator_refill_small_class_for_testing(std::size_t class_index) noexcept;
 std::size_t my_allocator_small_free_block_count_for_testing(std::size_t class_index) noexcept;
 std::size_t my_allocator_small_slab_count_for_testing(std::size_t class_index) noexcept;
+std::size_t my_allocator_large_block_count_for_testing() noexcept;
+std::size_t my_allocator_large_block_size_for_testing(void* ptr) noexcept;
+bool my_allocator_large_block_is_free_for_testing(void* ptr) noexcept;
 AllocatorStats my_allocator_stats() noexcept;
 void my_allocator_reset_for_testing() noexcept;
 

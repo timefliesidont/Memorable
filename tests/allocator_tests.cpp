@@ -67,7 +67,7 @@ TEST_CASE("my_malloc returns distinct live small allocations") {
   REQUIRE(first != second);
 }
 
-TEST_CASE("my_free remains a no-op for large bump allocations") {
+TEST_CASE("large allocations are not reused before the large free list exists") {
   memorable::my_allocator_reset_for_testing();
 
   void* first = my_malloc(4096);
@@ -376,4 +376,51 @@ TEST_CASE("small allocation stress refills a size class when one slab is exhaust
   for (void* ptr : allocations) {
     my_free(ptr);
   }
+}
+
+TEST_CASE("large allocations use aligned boundary-tagged blocks") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::size_t request_size = 4097;
+  void* ptr = my_malloc(request_size);
+
+  REQUIRE(ptr != nullptr);
+  REQUIRE(is_aligned(ptr, 16));
+  std::memset(ptr, 0xEF, request_size);
+
+  const std::size_t block_size = memorable::my_allocator_large_block_size_for_testing(ptr);
+  REQUIRE(block_size > request_size);
+  REQUIRE(block_size % 16 == 0);
+  REQUIRE_FALSE(memorable::my_allocator_large_block_is_free_for_testing(ptr));
+  REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 1);
+
+  const memorable::AllocatorStats stats = memorable::my_allocator_stats();
+  REQUIRE(stats.bump_offset == block_size);
+  REQUIRE(stats.requested_bytes == request_size);
+  REQUIRE(stats.allocation_count == 1);
+}
+
+TEST_CASE("free marks a large boundary-tagged block as free") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* ptr = my_malloc(8192);
+  REQUIRE(ptr != nullptr);
+  REQUIRE_FALSE(memorable::my_allocator_large_block_is_free_for_testing(ptr));
+
+  my_free(ptr);
+
+  REQUIRE(memorable::my_allocator_large_block_is_free_for_testing(ptr));
+  REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 1);
+}
+
+TEST_CASE("large block metadata is isolated from small allocations") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* small = my_malloc(128);
+  void* large = my_malloc(4096);
+
+  REQUIRE(small != nullptr);
+  REQUIRE(large != nullptr);
+  REQUIRE(memorable::my_allocator_large_block_size_for_testing(small) == 0);
+  REQUIRE(memorable::my_allocator_large_block_size_for_testing(large) > 4096);
 }
