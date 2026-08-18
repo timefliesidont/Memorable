@@ -15,13 +15,13 @@ Implemented:
 - Debug sanitizer configuration for ASan/UBSan on Clang/GCC-like compilers.
 - Catch2-based correctness tests through CMake FetchContent.
 - Baseline `my_malloc` / `my_free` API.
-- Baseline mmap/VirtualAlloc-backed bump allocator.
 - Small-object size-class lookup, slab refill, allocation, free, and reuse.
-- Early stats hooks for tests and later benchmarks.
+- Large-object boundary tags, address-ordered free-list reuse, splitting, and coalescing.
+- Benchmark-ready stats for live bytes, peak bytes, free bytes, and largest free block.
+- Internal implementation split into focused modules for the public facade, small slabs, large blocks, and OS memory mapping.
 
 Planned:
 
-- Large-object boundary tags and address-ordered coalescing free list.
 - Benchmark harness against system `malloc`.
 
 ## Architecture

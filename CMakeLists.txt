@@ -11,12 +11,17 @@ option(MEMORABLE_BUILD_TESTS "Build allocator correctness tests" ON)
 option(MEMORABLE_ENABLE_SANITIZERS "Enable ASan/UBSan in Debug builds for supported compilers" ON)
 
 add_library(memorable_allocator
+  src/large_allocator.cpp
   src/allocator.cpp
+  src/platform_memory.cpp
+  src/small_allocator.cpp
 )
 
 target_include_directories(memorable_allocator
   PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 target_compile_features(memorable_allocator PUBLIC cxx_std_17)
