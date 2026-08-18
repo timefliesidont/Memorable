@@ -14,6 +14,28 @@ bool is_aligned(void* ptr, std::size_t alignment) {
   return reinterpret_cast<std::uintptr_t>(ptr) % alignment == 0;
 }
 
+struct LiveAllocation {
+  void* ptr;
+  std::size_t size;
+  unsigned char pattern;
+};
+
+std::uint32_t next_value(std::uint32_t& state) {
+  state = state * 1664525u + 1013904223u;
+  return state;
+}
+
+void fill_allocation(const LiveAllocation& allocation) {
+  std::memset(allocation.ptr, allocation.pattern, allocation.size);
+}
+
+void require_allocation_pattern(const LiveAllocation& allocation) {
+  const auto* bytes = static_cast<const unsigned char*>(allocation.ptr);
+  for (std::size_t i = 0; i < allocation.size; ++i) {
+    REQUIRE(bytes[i] == allocation.pattern);
+  }
+}
+
 }  // namespace
 
 TEST_CASE("my_malloc returns writable 16-byte aligned memory") {
@@ -250,4 +272,108 @@ TEST_CASE("small allocation reuse stays within size classes") {
 
   REQUIRE(my_malloc(24) == small);
   REQUIRE(my_malloc(200) == larger);
+}
+
+TEST_CASE("small allocations are writable across every size class boundary") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::array<std::size_t, memorable::kSmallSizeClassCount> request_sizes = {
+      16,
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024,
+      2048,
+  };
+
+  std::vector<LiveAllocation> allocations;
+  allocations.reserve(request_sizes.size());
+
+  for (std::size_t i = 0; i < request_sizes.size(); ++i) {
+    void* ptr = my_malloc(request_sizes[i]);
+    REQUIRE(ptr != nullptr);
+    REQUIRE(is_aligned(ptr, 16));
+
+    LiveAllocation allocation{ptr, request_sizes[i], static_cast<unsigned char>(0x30 + i)};
+    fill_allocation(allocation);
+    allocations.push_back(allocation);
+  }
+
+  for (const LiveAllocation& allocation : allocations) {
+    require_allocation_pattern(allocation);
+  }
+  for (const LiveAllocation& allocation : allocations) {
+    my_free(allocation.ptr);
+  }
+}
+
+TEST_CASE("small allocation churn preserves live payloads under deterministic stress") {
+  memorable::my_allocator_reset_for_testing();
+
+  std::uint32_t generator = 0xC0FFEEu;
+  std::vector<LiveAllocation> live;
+  live.reserve(256);
+
+  for (std::size_t op = 0; op < 2000; ++op) {
+    const bool should_allocate =
+        live.empty() || live.size() < 64 || (next_value(generator) % 3 != 0);
+
+    if (should_allocate) {
+      const std::size_t size = (next_value(generator) % 2048) + 1;
+      void* ptr = my_malloc(size);
+      REQUIRE(ptr != nullptr);
+      REQUIRE(is_aligned(ptr, 16));
+
+      LiveAllocation allocation{
+          ptr,
+          size,
+          static_cast<unsigned char>((next_value(generator) % 251) + 1),
+      };
+      fill_allocation(allocation);
+      live.push_back(allocation);
+      continue;
+    }
+
+    const std::size_t index = next_value(generator) % live.size();
+    require_allocation_pattern(live[index]);
+    my_free(live[index].ptr);
+    live[index] = live.back();
+    live.pop_back();
+  }
+
+  for (const LiveAllocation& allocation : live) {
+    require_allocation_pattern(allocation);
+    my_free(allocation.ptr);
+  }
+}
+
+TEST_CASE("small allocation stress refills a size class when one slab is exhausted") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::size_t request_size = 2048;
+  constexpr std::size_t class_index = 7;
+
+  REQUIRE(memorable::my_allocator_refill_small_class_for_testing(class_index));
+  const std::size_t first_slab_capacity =
+      memorable::my_allocator_small_free_block_count_for_testing(class_index);
+  REQUIRE(first_slab_capacity > 0);
+
+  memorable::my_allocator_reset_for_testing();
+
+  std::vector<void*> allocations;
+  allocations.reserve(first_slab_capacity + 1);
+  for (std::size_t i = 0; i < first_slab_capacity + 1; ++i) {
+    void* ptr = my_malloc(request_size);
+    REQUIRE(ptr != nullptr);
+    REQUIRE(is_aligned(ptr, 16));
+    allocations.push_back(ptr);
+  }
+
+  REQUIRE(memorable::my_allocator_small_slab_count_for_testing(class_index) == 2);
+
+  for (void* ptr : allocations) {
+    my_free(ptr);
+  }
 }
