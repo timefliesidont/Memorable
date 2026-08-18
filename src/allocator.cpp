@@ -24,6 +24,7 @@ constexpr std::size_t kSmallUserOffset = 16;
 constexpr std::size_t kMinSmallSizeClass = memorable::kSmallSizeClasses.front();
 constexpr std::size_t kMaxSmallSizeClass = memorable::kSmallSizeClasses.back();
 constexpr std::size_t kLargeAllocatedFlag = 1;
+constexpr std::size_t kMinLargePayloadSize = 16;
 static_assert(kSmallUserOffset == kSmallHeaderOffset + sizeof(std::uint64_t));
 
 struct BumpArena {
@@ -71,7 +72,9 @@ static_assert(sizeof(LargeBlockHeader) % kAlignment == 0);
 
 BumpArena g_arena;
 std::array<SmallClassState, memorable::kSmallSizeClassCount> g_small_classes;
+LargeBlockHeader* g_large_free_list = nullptr;
 std::size_t g_large_block_count = 0;
+std::size_t g_large_free_block_count = 0;
 std::mutex g_allocator_mutex;
 
 void* os_reserve(std::size_t size) noexcept;
@@ -124,6 +127,38 @@ bool large_block_is_allocated(const LargeBlockHeader* header) noexcept {
   return (header->size_and_flags & kLargeAllocatedFlag) != 0;
 }
 
+std::size_t min_large_block_size() noexcept {
+  return align_up(sizeof(LargeBlockHeader) + kMinLargePayloadSize + sizeof(LargeBlockFooter),
+                  kAlignment);
+}
+
+LargeBlockHeader* large_header_from_payload(void* ptr) noexcept {
+  if (ptr == nullptr || g_arena.base == nullptr) {
+    return nullptr;
+  }
+
+  const std::uintptr_t user_address = reinterpret_cast<std::uintptr_t>(ptr);
+  const std::uintptr_t arena_start = reinterpret_cast<std::uintptr_t>(g_arena.base);
+  const std::uintptr_t arena_end = arena_start + g_arena.offset;
+  if (user_address < arena_start + sizeof(LargeBlockHeader) || user_address >= arena_end) {
+    return nullptr;
+  }
+
+  auto* header =
+      reinterpret_cast<LargeBlockHeader*>(static_cast<std::byte*>(ptr) - sizeof(LargeBlockHeader));
+  const std::uintptr_t header_address = reinterpret_cast<std::uintptr_t>(header);
+  if (header_address < arena_start || header_address + sizeof(LargeBlockHeader) > arena_end) {
+    return nullptr;
+  }
+
+  const std::size_t block_size = large_block_size(header);
+  if (block_size < min_large_block_size() || block_size % kAlignment != 0 ||
+      header_address + block_size > arena_end) {
+    return nullptr;
+  }
+  return header;
+}
+
 void write_large_boundary_tags(LargeBlockHeader* header,
                                std::size_t block_size,
                                std::size_t requested_size,
@@ -138,6 +173,51 @@ void write_large_boundary_tags(LargeBlockHeader* header,
       reinterpret_cast<LargeBlockFooter*>(reinterpret_cast<std::byte*>(header) + block_size -
                                           sizeof(LargeBlockFooter));
   footer->size_and_flags = header->size_and_flags;
+}
+
+void insert_large_free_block_locked(LargeBlockHeader* block) noexcept {
+  LargeBlockHeader* previous = nullptr;
+  LargeBlockHeader* current = g_large_free_list;
+  while (current != nullptr && current < block) {
+    previous = current;
+    current = current->next_free;
+  }
+
+  block->prev_free = previous;
+  block->next_free = current;
+  if (previous != nullptr) {
+    previous->next_free = block;
+  } else {
+    g_large_free_list = block;
+  }
+  if (current != nullptr) {
+    current->prev_free = block;
+  }
+  g_large_free_block_count += 1;
+}
+
+void remove_large_free_block_locked(LargeBlockHeader* block) noexcept {
+  if (block->prev_free != nullptr) {
+    block->prev_free->next_free = block->next_free;
+  } else {
+    g_large_free_list = block->next_free;
+  }
+  if (block->next_free != nullptr) {
+    block->next_free->prev_free = block->prev_free;
+  }
+
+  block->prev_free = nullptr;
+  block->next_free = nullptr;
+  g_large_free_block_count -= 1;
+}
+
+LargeBlockHeader* find_large_free_block(std::size_t needed_block_size) noexcept {
+  for (LargeBlockHeader* block = g_large_free_list; block != nullptr; block = block->next_free) {
+    if (large_block_size(block) >= needed_block_size) {
+      return block;
+    }
+  }
+  return nullptr;
 }
 
 std::uintptr_t small_slab_slot_start(SmallSlabHeader* slab) noexcept {
@@ -274,17 +354,43 @@ void* allocate_large_locked(std::size_t size) noexcept {
     return nullptr;
   }
 
-  const std::size_t block_size =
+  const std::size_t needed_block_size =
       align_up(sizeof(LargeBlockHeader) + payload_size + sizeof(LargeBlockFooter), kAlignment);
-  if (block_size == 0 || aligned_offset > g_arena.size ||
-      block_size > g_arena.size - aligned_offset) {
+  if (needed_block_size == 0) {
+    return nullptr;
+  }
+
+  LargeBlockHeader* reusable = find_large_free_block(needed_block_size);
+  if (reusable != nullptr) {
+    remove_large_free_block_locked(reusable);
+
+    const std::size_t reusable_size = large_block_size(reusable);
+    const std::size_t leftover_size = reusable_size - needed_block_size;
+    if (leftover_size >= min_large_block_size()) {
+      auto* remainder =
+          reinterpret_cast<LargeBlockHeader*>(reinterpret_cast<std::byte*>(reusable) +
+                                              needed_block_size);
+      write_large_boundary_tags(remainder, leftover_size, 0, false);
+      insert_large_free_block_locked(remainder);
+      write_large_boundary_tags(reusable, needed_block_size, size, true);
+      g_large_block_count += 1;
+    } else {
+      write_large_boundary_tags(reusable, reusable_size, size, true);
+    }
+
+    g_arena.requested_bytes += size;
+    g_arena.allocation_count += 1;
+    return reinterpret_cast<std::byte*>(reusable) + sizeof(LargeBlockHeader);
+  }
+
+  if (aligned_offset > g_arena.size || needed_block_size > g_arena.size - aligned_offset) {
     return nullptr;
   }
 
   auto* header = reinterpret_cast<LargeBlockHeader*>(g_arena.base + aligned_offset);
-  write_large_boundary_tags(header, block_size, size, true);
+  write_large_boundary_tags(header, needed_block_size, size, true);
 
-  g_arena.offset = aligned_offset + block_size;
+  g_arena.offset = aligned_offset + needed_block_size;
   g_arena.requested_bytes += size;
   g_arena.allocation_count += 1;
   g_large_block_count += 1;
@@ -360,12 +466,10 @@ extern "C" void my_free(void* ptr) noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
   const SmallOwner owner = find_small_owner(ptr);
   if (owner.slab == nullptr) {
-    auto* header =
-        reinterpret_cast<LargeBlockHeader*>(static_cast<std::byte*>(ptr) - sizeof(LargeBlockHeader));
-    if (g_arena.base != nullptr && header >= reinterpret_cast<LargeBlockHeader*>(g_arena.base) &&
-        reinterpret_cast<std::byte*>(header) < g_arena.base + g_arena.offset &&
-        large_block_is_allocated(header)) {
+    LargeBlockHeader* header = large_header_from_payload(ptr);
+    if (header != nullptr && large_block_is_allocated(header)) {
       write_large_boundary_tags(header, large_block_size(header), header->requested_size, false);
+      insert_large_free_block_locked(header);
     }
     return;
   }
@@ -430,31 +534,37 @@ std::size_t my_allocator_large_block_count_for_testing() noexcept {
   return g_large_block_count;
 }
 
-std::size_t my_allocator_large_block_size_for_testing(void* ptr) noexcept {
-  if (ptr == nullptr) {
-    return 0;
-  }
-
+std::size_t my_allocator_large_free_block_count_for_testing() noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
-  auto* header =
-      reinterpret_cast<LargeBlockHeader*>(static_cast<std::byte*>(ptr) - sizeof(LargeBlockHeader));
-  if (g_arena.base == nullptr || reinterpret_cast<std::byte*>(header) < g_arena.base ||
-      reinterpret_cast<std::byte*>(header) >= g_arena.base + g_arena.offset) {
+  return g_large_free_block_count;
+}
+
+bool my_allocator_large_free_list_is_address_ordered_for_testing() noexcept {
+  std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  const LargeBlockHeader* previous = nullptr;
+  for (const LargeBlockHeader* current = g_large_free_list; current != nullptr;
+       current = current->next_free) {
+    if (previous != nullptr && previous >= current) {
+      return false;
+    }
+    previous = current;
+  }
+  return true;
+}
+
+std::size_t my_allocator_large_block_size_for_testing(void* ptr) noexcept {
+  std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  LargeBlockHeader* header = large_header_from_payload(ptr);
+  if (header == nullptr) {
     return 0;
   }
   return large_block_size(header);
 }
 
 bool my_allocator_large_block_is_free_for_testing(void* ptr) noexcept {
-  if (ptr == nullptr) {
-    return false;
-  }
-
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
-  auto* header =
-      reinterpret_cast<LargeBlockHeader*>(static_cast<std::byte*>(ptr) - sizeof(LargeBlockHeader));
-  if (g_arena.base == nullptr || reinterpret_cast<std::byte*>(header) < g_arena.base ||
-      reinterpret_cast<std::byte*>(header) >= g_arena.base + g_arena.offset) {
+  LargeBlockHeader* header = large_header_from_payload(ptr);
+  if (header == nullptr) {
     return false;
   }
   return !large_block_is_allocated(header);
@@ -479,7 +589,9 @@ void my_allocator_reset_for_testing() noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
   os_release(g_arena.base, g_arena.size);
   g_arena = BumpArena{};
+  g_large_free_list = nullptr;
   g_large_block_count = 0;
+  g_large_free_block_count = 0;
   reset_small_classes();
 }
 

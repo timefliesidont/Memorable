@@ -67,16 +67,19 @@ TEST_CASE("my_malloc returns distinct live small allocations") {
   REQUIRE(first != second);
 }
 
-TEST_CASE("large allocations are not reused before the large free list exists") {
+TEST_CASE("large allocations reuse an exact-fit freed block") {
   memorable::my_allocator_reset_for_testing();
 
   void* first = my_malloc(4096);
   my_free(first);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+
   void* second = my_malloc(4096);
 
   REQUIRE(first != nullptr);
   REQUIRE(second != nullptr);
-  REQUIRE(first != second);
+  REQUIRE(first == second);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 0);
 }
 
 TEST_CASE("zero-size allocation returns nullptr") {
@@ -411,6 +414,7 @@ TEST_CASE("free marks a large boundary-tagged block as free") {
 
   REQUIRE(memorable::my_allocator_large_block_is_free_for_testing(ptr));
   REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 1);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
 }
 
 TEST_CASE("large block metadata is isolated from small allocations") {
@@ -423,4 +427,42 @@ TEST_CASE("large block metadata is isolated from small allocations") {
   REQUIRE(large != nullptr);
   REQUIRE(memorable::my_allocator_large_block_size_for_testing(small) == 0);
   REQUIRE(memorable::my_allocator_large_block_size_for_testing(large) > 4096);
+}
+
+TEST_CASE("large free list remains address ordered regardless of free order") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* first = my_malloc(4096);
+  void* second = my_malloc(4096);
+  void* third = my_malloc(4096);
+
+  REQUIRE(first != nullptr);
+  REQUIRE(second != nullptr);
+  REQUIRE(third != nullptr);
+
+  my_free(third);
+  my_free(first);
+  my_free(second);
+
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 3);
+  REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
+}
+
+TEST_CASE("large allocation splits an oversized free block for reuse") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* large = my_malloc(16 * 1024);
+  REQUIRE(large != nullptr);
+  const std::size_t original_block_size = memorable::my_allocator_large_block_size_for_testing(large);
+
+  my_free(large);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+
+  void* smaller = my_malloc(4096);
+
+  REQUIRE(smaller == large);
+  REQUIRE(memorable::my_allocator_large_block_size_for_testing(smaller) < original_block_size);
+  REQUIRE(memorable::my_allocator_large_free_block_count_for_testing() == 1);
+  REQUIRE(memorable::my_allocator_large_block_count_for_testing() == 2);
+  REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
 }
