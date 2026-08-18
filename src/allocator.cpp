@@ -17,8 +17,12 @@ namespace {
 
 constexpr std::size_t kAlignment = 16;
 constexpr std::size_t kInitialArenaSize = 64 * 1024 * 1024;
+constexpr std::size_t kSmallSlabSize = 1024 * 1024;
+constexpr std::size_t kSmallHeaderOffset = 8;
+constexpr std::size_t kSmallUserOffset = 16;
 constexpr std::size_t kMinSmallSizeClass = memorable::kSmallSizeClasses.front();
 constexpr std::size_t kMaxSmallSizeClass = memorable::kSmallSizeClasses.back();
+static_assert(kSmallUserOffset == kSmallHeaderOffset + sizeof(std::uint64_t));
 
 struct BumpArena {
   std::byte* base = nullptr;
@@ -28,8 +32,29 @@ struct BumpArena {
   std::size_t allocation_count = 0;
 };
 
+struct FreeSlot {
+  FreeSlot* next;
+};
+
+struct SmallSlabHeader {
+  SmallSlabHeader* next;
+  std::size_t class_index;
+  std::size_t slot_count;
+};
+
+struct SmallClassState {
+  FreeSlot* free_list = nullptr;
+  SmallSlabHeader* slabs = nullptr;
+  std::size_t free_count = 0;
+  std::size_t slab_count = 0;
+};
+
 BumpArena g_arena;
+std::array<SmallClassState, memorable::kSmallSizeClassCount> g_small_classes;
 std::mutex g_allocator_mutex;
+
+void* os_reserve(std::size_t size) noexcept;
+void os_release(void* ptr, std::size_t size) noexcept;
 
 std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
   const std::size_t mask = alignment - 1;
@@ -63,6 +88,66 @@ std::size_t log2_power_of_two(std::size_t value) noexcept {
   }
   return result;
 #endif
+}
+
+std::size_t small_slot_size(std::size_t class_index) noexcept {
+  return align_up(kSmallUserOffset + memorable::kSmallSizeClasses[class_index], kAlignment);
+}
+
+void reset_small_classes() noexcept {
+  for (SmallClassState& state : g_small_classes) {
+    SmallSlabHeader* slab = state.slabs;
+    while (slab != nullptr) {
+      SmallSlabHeader* next = slab->next;
+      os_release(slab, kSmallSlabSize);
+      slab = next;
+    }
+    state = SmallClassState{};
+  }
+}
+
+bool refill_small_class_locked(std::size_t class_index) noexcept {
+  if (class_index >= memorable::kSmallSizeClassCount) {
+    return false;
+  }
+
+  void* memory = os_reserve(kSmallSlabSize);
+  if (memory == nullptr) {
+    return false;
+  }
+
+  auto* slab = static_cast<SmallSlabHeader*>(memory);
+  const std::size_t slot_size = small_slot_size(class_index);
+  const std::size_t raw_slot_start = reinterpret_cast<std::uintptr_t>(slab) + sizeof(SmallSlabHeader);
+  const std::size_t slot_start = align_up(raw_slot_start, kAlignment);
+  const std::size_t slab_end = reinterpret_cast<std::uintptr_t>(slab) + kSmallSlabSize;
+
+  if (slot_start == 0 || slot_start >= slab_end || slot_size == 0) {
+    os_release(memory, kSmallSlabSize);
+    return false;
+  }
+
+  SmallClassState& state = g_small_classes[class_index];
+  std::size_t slot_count = 0;
+  for (std::size_t cursor = slot_start; cursor + slot_size <= slab_end; cursor += slot_size) {
+    auto* slot = reinterpret_cast<FreeSlot*>(cursor);
+    slot->next = state.free_list;
+    state.free_list = slot;
+    slot_count += 1;
+  }
+
+  if (slot_count == 0) {
+    os_release(memory, kSmallSlabSize);
+    return false;
+  }
+
+  slab->next = state.slabs;
+  slab->class_index = class_index;
+  slab->slot_count = slot_count;
+  state.slabs = slab;
+  state.free_count += slot_count;
+  state.slab_count += 1;
+  return true;
 }
 
 void* os_reserve(std::size_t size) noexcept {
@@ -165,6 +250,29 @@ std::size_t my_small_size_class_block_size(std::size_t class_index) noexcept {
   return kSmallSizeClasses[class_index];
 }
 
+bool my_allocator_refill_small_class_for_testing(std::size_t class_index) noexcept {
+  std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  return refill_small_class_locked(class_index);
+}
+
+std::size_t my_allocator_small_free_block_count_for_testing(std::size_t class_index) noexcept {
+  if (class_index >= kSmallSizeClassCount) {
+    return 0;
+  }
+
+  std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  return g_small_classes[class_index].free_count;
+}
+
+std::size_t my_allocator_small_slab_count_for_testing(std::size_t class_index) noexcept {
+  if (class_index >= kSmallSizeClassCount) {
+    return 0;
+  }
+
+  std::lock_guard<std::mutex> lock(g_allocator_mutex);
+  return g_small_classes[class_index].slab_count;
+}
+
 AllocatorStats my_allocator_stats() noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
   return AllocatorStats{
@@ -179,6 +287,7 @@ void my_allocator_reset_for_testing() noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
   os_release(g_arena.base, g_arena.size);
   g_arena = BumpArena{};
+  reset_small_classes();
 }
 
 }  // namespace memorable

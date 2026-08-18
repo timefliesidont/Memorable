@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -131,4 +132,60 @@ TEST_CASE("small size-class block sizes are the expected allocator contract") {
     REQUIRE(memorable::my_small_size_class_block_size(i) == expected[i]);
   }
   REQUIRE(memorable::my_small_size_class_block_size(expected.size()) == 0);
+}
+
+TEST_CASE("small slab refill populates one free list without affecting other classes") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::size_t class_index = 2;
+  REQUIRE(memorable::my_allocator_refill_small_class_for_testing(class_index));
+
+  REQUIRE(memorable::my_allocator_small_slab_count_for_testing(class_index) == 1);
+  REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(class_index) > 0);
+
+  for (std::size_t i = 0; i < memorable::kSmallSizeClassCount; ++i) {
+    if (i == class_index) {
+      continue;
+    }
+    REQUIRE(memorable::my_allocator_small_slab_count_for_testing(i) == 0);
+    REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(i) == 0);
+  }
+}
+
+TEST_CASE("small slab refill can populate every size class") {
+  memorable::my_allocator_reset_for_testing();
+
+  for (std::size_t i = 0; i < memorable::kSmallSizeClassCount; ++i) {
+    REQUIRE(memorable::my_allocator_refill_small_class_for_testing(i));
+    REQUIRE(memorable::my_allocator_small_slab_count_for_testing(i) == 1);
+    REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(i) > 0);
+  }
+}
+
+TEST_CASE("small slab refill appends capacity for a class") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::size_t class_index = 7;
+  REQUIRE(memorable::my_allocator_refill_small_class_for_testing(class_index));
+
+  const std::size_t first_count =
+      memorable::my_allocator_small_free_block_count_for_testing(class_index);
+  REQUIRE(first_count > 0);
+
+  REQUIRE(memorable::my_allocator_refill_small_class_for_testing(class_index));
+
+  REQUIRE(memorable::my_allocator_small_slab_count_for_testing(class_index) == 2);
+  REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(class_index) ==
+          first_count * 2);
+}
+
+TEST_CASE("small slab refill rejects invalid classes") {
+  memorable::my_allocator_reset_for_testing();
+
+  REQUIRE_FALSE(
+      memorable::my_allocator_refill_small_class_for_testing(memorable::kSmallSizeClassCount));
+  REQUIRE(memorable::my_allocator_small_slab_count_for_testing(memorable::kSmallSizeClassCount) ==
+          0);
+  REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(
+              memorable::kSmallSizeClassCount) == 0);
 }
