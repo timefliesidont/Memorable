@@ -57,6 +57,11 @@ struct SmallOwner {
   std::uintptr_t slot_address = 0;
 };
 
+struct SmallHeaderInfo {
+  std::size_t class_index = memorable::kInvalidSizeClass;
+  std::size_t requested_size = 0;
+};
+
 struct LargeBlockHeader {
   std::size_t size_and_flags;
   std::size_t requested_size;
@@ -75,6 +80,11 @@ std::array<SmallClassState, memorable::kSmallSizeClassCount> g_small_classes;
 LargeBlockHeader* g_large_free_list = nullptr;
 std::size_t g_large_block_count = 0;
 std::size_t g_large_free_block_count = 0;
+std::size_t g_active_requested_bytes = 0;
+std::size_t g_active_payload_bytes = 0;
+std::size_t g_peak_active_requested_bytes = 0;
+std::size_t g_peak_active_payload_bytes = 0;
+std::size_t g_active_allocation_count = 0;
 std::mutex g_allocator_mutex;
 
 void* os_reserve(std::size_t size) noexcept;
@@ -119,6 +129,17 @@ std::size_t small_slot_size(std::size_t class_index) noexcept {
   return align_up(kSmallUserOffset + memorable::kSmallSizeClasses[class_index], kAlignment);
 }
 
+std::uint64_t pack_small_header(std::size_t class_index, std::size_t requested_size) noexcept {
+  return (static_cast<std::uint64_t>(requested_size) << 8) | static_cast<std::uint64_t>(class_index);
+}
+
+SmallHeaderInfo unpack_small_header(std::uint64_t header) noexcept {
+  return SmallHeaderInfo{
+      static_cast<std::size_t>(header & 0xFFu),
+      static_cast<std::size_t>(header >> 8),
+  };
+}
+
 std::size_t large_block_size(const LargeBlockHeader* header) noexcept {
   return header->size_and_flags & ~static_cast<std::size_t>(kAlignment - 1);
 }
@@ -129,6 +150,22 @@ std::size_t large_payload_capacity(const LargeBlockHeader* header) noexcept {
 
 bool large_block_is_allocated(const LargeBlockHeader* header) noexcept {
   return (header->size_and_flags & kLargeAllocatedFlag) != 0;
+}
+
+void record_allocation(std::size_t requested_size, std::size_t payload_size) noexcept {
+  g_arena.requested_bytes += requested_size;
+  g_arena.allocation_count += 1;
+  g_active_requested_bytes += requested_size;
+  g_active_payload_bytes += payload_size;
+  g_active_allocation_count += 1;
+  g_peak_active_requested_bytes = std::max(g_peak_active_requested_bytes, g_active_requested_bytes);
+  g_peak_active_payload_bytes = std::max(g_peak_active_payload_bytes, g_active_payload_bytes);
+}
+
+void record_free(std::size_t requested_size, std::size_t payload_size) noexcept {
+  g_active_requested_bytes -= requested_size;
+  g_active_payload_bytes -= payload_size;
+  g_active_allocation_count -= 1;
 }
 
 std::size_t min_large_block_size() noexcept {
@@ -392,10 +429,10 @@ void* allocate_small_locked(std::size_t size) noexcept {
   state.free_list = slot->next;
   state.free_count -= 1;
 
-  auto* header = reinterpret_cast<std::uint64_t*>(reinterpret_cast<std::byte*>(slot) + kSmallHeaderOffset);
-  *header = static_cast<std::uint64_t>(class_index);
-  g_arena.requested_bytes += size;
-  g_arena.allocation_count += 1;
+  auto* header =
+      reinterpret_cast<std::uint64_t*>(reinterpret_cast<std::byte*>(slot) + kSmallHeaderOffset);
+  *header = pack_small_header(class_index, size);
+  record_allocation(size, memorable::kSmallSizeClasses[class_index]);
   return reinterpret_cast<std::byte*>(slot) + kSmallUserOffset;
 }
 
@@ -441,8 +478,7 @@ void* allocate_large_locked(std::size_t size) noexcept {
       write_large_boundary_tags(reusable, reusable_size, size, true);
     }
 
-    g_arena.requested_bytes += size;
-    g_arena.allocation_count += 1;
+    record_allocation(size, large_payload_capacity(reusable));
     return reinterpret_cast<std::byte*>(reusable) + sizeof(LargeBlockHeader);
   }
 
@@ -454,8 +490,7 @@ void* allocate_large_locked(std::size_t size) noexcept {
   write_large_boundary_tags(header, needed_block_size, size, true);
 
   g_arena.offset = aligned_offset + needed_block_size;
-  g_arena.requested_bytes += size;
-  g_arena.allocation_count += 1;
+  record_allocation(size, large_payload_capacity(header));
   g_large_block_count += 1;
   return reinterpret_cast<std::byte*>(header) + sizeof(LargeBlockHeader);
 }
@@ -531,14 +566,18 @@ extern "C" void my_free(void* ptr) noexcept {
   if (owner.slab == nullptr) {
     LargeBlockHeader* header = large_header_from_payload(ptr);
     if (header != nullptr && large_block_is_allocated(header)) {
+      const std::size_t requested_size = header->requested_size;
+      const std::size_t payload_size = large_payload_capacity(header);
       write_large_boundary_tags(header, large_block_size(header), header->requested_size, false);
+      record_free(requested_size, payload_size);
       insert_large_free_block_locked(coalesce_large_block_locked(header));
     }
     return;
   }
 
   auto* header = reinterpret_cast<std::uint64_t*>(static_cast<std::byte*>(ptr) - sizeof(std::uint64_t));
-  const std::size_t class_index = static_cast<std::size_t>(*header);
+  const SmallHeaderInfo header_info = unpack_small_header(*header);
+  const std::size_t class_index = header_info.class_index;
   if (class_index != owner.slab->class_index || class_index >= memorable::kSmallSizeClassCount) {
     return;
   }
@@ -548,6 +587,7 @@ extern "C" void my_free(void* ptr) noexcept {
   slot->next = state.free_list;
   state.free_list = slot;
   state.free_count += 1;
+  record_free(header_info.requested_size, memorable::kSmallSizeClasses[class_index]);
 }
 
 namespace memorable {
@@ -645,8 +685,23 @@ bool my_allocator_large_block_is_free_for_testing(void* ptr) noexcept {
 AllocatorStats my_allocator_stats() noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
   std::size_t small_mapped_bytes = 0;
+  std::size_t free_payload_bytes = 0;
+  std::size_t largest_free_payload_bytes = 0;
   for (const SmallClassState& state : g_small_classes) {
     small_mapped_bytes += state.slab_count * kSmallSlabSize;
+  }
+  for (std::size_t i = 0; i < kSmallSizeClassCount; ++i) {
+    const std::size_t free_bytes = g_small_classes[i].free_count * kSmallSizeClasses[i];
+    free_payload_bytes += free_bytes;
+    if (g_small_classes[i].free_count > 0) {
+      largest_free_payload_bytes = std::max(largest_free_payload_bytes, kSmallSizeClasses[i]);
+    }
+  }
+  for (const LargeBlockHeader* block = g_large_free_list; block != nullptr;
+       block = block->next_free) {
+    const std::size_t payload_capacity = large_payload_capacity(block);
+    free_payload_bytes += payload_capacity;
+    largest_free_payload_bytes = std::max(largest_free_payload_bytes, payload_capacity);
   }
 
   return AllocatorStats{
@@ -654,6 +709,13 @@ AllocatorStats my_allocator_stats() noexcept {
       g_arena.offset,
       g_arena.requested_bytes,
       g_arena.allocation_count,
+      g_active_requested_bytes,
+      g_active_payload_bytes,
+      g_peak_active_requested_bytes,
+      g_peak_active_payload_bytes,
+      g_active_allocation_count,
+      free_payload_bytes,
+      largest_free_payload_bytes,
   };
 }
 
@@ -664,6 +726,11 @@ void my_allocator_reset_for_testing() noexcept {
   g_large_free_list = nullptr;
   g_large_block_count = 0;
   g_large_free_block_count = 0;
+  g_active_requested_bytes = 0;
+  g_active_payload_bytes = 0;
+  g_peak_active_requested_bytes = 0;
+  g_peak_active_payload_bytes = 0;
+  g_active_allocation_count = 0;
   reset_small_classes();
 }
 

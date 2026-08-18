@@ -31,6 +31,13 @@ struct AllocatorStats {
   std::size_t bump_offset;
   std::size_t requested_bytes;
   std::size_t allocation_count;
+  std::size_t active_requested_bytes;
+  std::size_t active_payload_bytes;
+  std::size_t peak_active_requested_bytes;
+  std::size_t peak_active_payload_bytes;
+  std::size_t active_allocation_count;
+  std::size_t free_payload_bytes;
+  std::size_t largest_free_payload_bytes;
 };
 
 std::size_t my_small_size_class_index(std::size_t size) noexcept;

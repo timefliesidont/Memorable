@@ -105,6 +105,11 @@ TEST_CASE("allocator stats expose baseline arena behavior") {
   REQUIRE(stats.allocation_count == kAllocations);
   REQUIRE(stats.requested_bytes == kAllocations * 4096);
   REQUIRE(stats.bump_offset >= kAllocations * 4096);
+  REQUIRE(stats.active_allocation_count == kAllocations);
+  REQUIRE(stats.active_requested_bytes == kAllocations * 4096);
+  REQUIRE(stats.active_payload_bytes >= stats.active_requested_bytes);
+  REQUIRE(stats.peak_active_requested_bytes == stats.active_requested_bytes);
+  REQUIRE(stats.peak_active_payload_bytes == stats.active_payload_bytes);
 }
 
 TEST_CASE("small size-class lookup maps requests to doubling classes") {
@@ -249,6 +254,31 @@ TEST_CASE("my_free returns small allocations to the owning class") {
 
   REQUIRE(memorable::my_allocator_small_free_block_count_for_testing(class_index) ==
           free_after_alloc + 1);
+}
+
+TEST_CASE("stats track small allocation live bytes and internal fragmentation") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* ptr = my_malloc(24);
+  REQUIRE(ptr != nullptr);
+
+  memorable::AllocatorStats stats = memorable::my_allocator_stats();
+  REQUIRE(stats.active_allocation_count == 1);
+  REQUIRE(stats.active_requested_bytes == 24);
+  REQUIRE(stats.active_payload_bytes == 32);
+  REQUIRE(stats.peak_active_requested_bytes == 24);
+  REQUIRE(stats.peak_active_payload_bytes == 32);
+
+  my_free(ptr);
+
+  stats = memorable::my_allocator_stats();
+  REQUIRE(stats.active_allocation_count == 0);
+  REQUIRE(stats.active_requested_bytes == 0);
+  REQUIRE(stats.active_payload_bytes == 0);
+  REQUIRE(stats.peak_active_requested_bytes == 24);
+  REQUIRE(stats.peak_active_payload_bytes == 32);
+  REQUIRE(stats.free_payload_bytes >= 32);
+  REQUIRE(stats.largest_free_payload_bytes >= 32);
 }
 
 TEST_CASE("small free-list reuses the most recently freed block") {
@@ -471,6 +501,31 @@ TEST_CASE("large allocation splits an oversized free block for reuse") {
   REQUIRE(memorable::my_allocator_large_free_list_is_address_ordered_for_testing());
 }
 
+TEST_CASE("stats track large allocation live and free payload capacity") {
+  memorable::my_allocator_reset_for_testing();
+
+  constexpr std::size_t request_size = 4097;
+  void* ptr = my_malloc(request_size);
+  REQUIRE(ptr != nullptr);
+
+  const std::size_t payload_capacity =
+      memorable::my_allocator_large_payload_capacity_for_testing(ptr);
+  memorable::AllocatorStats stats = memorable::my_allocator_stats();
+  REQUIRE(stats.active_allocation_count == 1);
+  REQUIRE(stats.active_requested_bytes == request_size);
+  REQUIRE(stats.active_payload_bytes == payload_capacity);
+  REQUIRE(stats.active_payload_bytes > stats.active_requested_bytes);
+
+  my_free(ptr);
+
+  stats = memorable::my_allocator_stats();
+  REQUIRE(stats.active_allocation_count == 0);
+  REQUIRE(stats.active_requested_bytes == 0);
+  REQUIRE(stats.active_payload_bytes == 0);
+  REQUIRE(stats.free_payload_bytes >= payload_capacity);
+  REQUIRE(stats.largest_free_payload_bytes >= payload_capacity);
+}
+
 TEST_CASE("large free coalesces with the right neighbor") {
   memorable::my_allocator_reset_for_testing();
 
@@ -547,4 +602,27 @@ TEST_CASE("large free coalesces with both neighbors") {
   void* combined = my_malloc(12 * 1024);
   REQUIRE(combined == first);
   REQUIRE(memorable::my_allocator_large_payload_capacity_for_testing(combined) >= 12 * 1024);
+}
+
+TEST_CASE("stats report largest coalesced free payload") {
+  memorable::my_allocator_reset_for_testing();
+
+  void* first = my_malloc(4096);
+  void* second = my_malloc(4096);
+  void* third = my_malloc(4096);
+  void* guard = my_malloc(4096);
+
+  REQUIRE(first != nullptr);
+  REQUIRE(second != nullptr);
+  REQUIRE(third != nullptr);
+  REQUIRE(guard != nullptr);
+
+  my_free(first);
+  my_free(second);
+  my_free(third);
+
+  const memorable::AllocatorStats stats = memorable::my_allocator_stats();
+  REQUIRE(stats.free_payload_bytes >= 12 * 1024);
+  REQUIRE(stats.largest_free_payload_bytes >= 12 * 1024);
+  REQUIRE(stats.active_allocation_count == 1);
 }
