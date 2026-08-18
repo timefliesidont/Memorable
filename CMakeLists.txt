@@ -8,6 +8,7 @@ project(
 )
 
 option(MEMORABLE_BUILD_TESTS "Build allocator correctness tests" ON)
+option(MEMORABLE_BUILD_BENCHMARKS "Build allocator benchmark executable" ON)
 option(MEMORABLE_ENABLE_SANITIZERS "Enable ASan/UBSan in Debug builds for supported compilers" ON)
 
 add_library(memorable_allocator
@@ -80,4 +81,27 @@ if(MEMORABLE_BUILD_TESTS)
   list(APPEND CMAKE_MODULE_PATH ${catch2_SOURCE_DIR}/extras)
   include(Catch)
   catch_discover_tests(memorable_allocator_tests)
+endif()
+
+if(MEMORABLE_BUILD_BENCHMARKS)
+  add_executable(memorable_allocator_benchmark
+    benchmarks/allocator_benchmark.cpp
+  )
+
+  target_link_libraries(memorable_allocator_benchmark
+    PRIVATE
+      memorable_allocator
+  )
+
+  if(MEMORABLE_ENABLE_SANITIZERS AND NOT MSVC)
+    target_compile_options(memorable_allocator_benchmark
+      PRIVATE
+        $<$<CONFIG:Debug>:-fsanitize=address,undefined>
+        $<$<CONFIG:Debug>:-fno-omit-frame-pointer>
+    )
+    target_link_options(memorable_allocator_benchmark
+      PRIVATE
+        $<$<CONFIG:Debug>:-fsanitize=address,undefined>
+    )
+  endif()
 endif()

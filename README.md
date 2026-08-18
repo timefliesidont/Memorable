@@ -18,11 +18,12 @@ Implemented:
 - Small-object size-class lookup, slab refill, allocation, free, and reuse.
 - Large-object boundary tags, address-ordered free-list reuse, splitting, and coalescing.
 - Benchmark-ready stats for live bytes, peak bytes, free bytes, and largest free block.
+- Deterministic benchmark harness comparing Memorable Allocator against system `malloc`.
 - Internal implementation split into focused modules for the public facade, small slabs, large blocks, and OS memory mapping.
 
 Planned:
 
-- Benchmark harness against system `malloc`.
+- Resume-grade benchmark runs and result analysis.
 
 ## Architecture
 
@@ -83,6 +84,7 @@ Release builds are intended for benchmarking and leave sanitizers off:
 ```bash
 cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release
+./build-release/memorable_allocator_benchmark --ops 1000000
 ```
 
 ## Platform Notes
@@ -91,14 +93,19 @@ The project is developed on macOS and uses `mmap` on POSIX platforms. A small `V
 
 ## Benchmark Plan
 
-Benchmarks will compare `my_malloc` / `my_free` against system `malloc` / `free` using deterministic workloads.
+The benchmark harness compares `my_malloc` / `my_free` against system `malloc` / `free` using deterministic allocation/free workloads. Run it from a Release build:
+
+```bash
+./build-release/memorable_allocator_benchmark --ops 1000000
+```
+
+The output reports throughput for both allocators and allocator-internal memory metrics for Memorable Allocator. `int_frag%` is computed from peak live requested bytes versus peak live payload capacity; `free_bytes`, `largest_free`, and `largest%` describe the allocator's reusable free memory after the workload is cleaned up.
 
 | Workload | What it stresses | System malloc ops/sec | Custom allocator ops/sec | Fragmentation notes |
 | --- | --- | ---: | ---: | --- |
-| Small-only churn | Size-class throughput and reuse | TBD | TBD | TBD |
-| Large-only churn | Boundary tags and coalescing | TBD | TBD | TBD |
-| Mixed random | Routing and allocator balance | TBD | TBD | TBD |
-| Fragmentation pattern | Free-space reuse under holes | TBD | TBD | TBD |
+| `small_churn` | Size-class throughput, slab refill, and reuse | TBD | TBD | TBD |
+| `large_churn` | Boundary tags, splitting, free-list reuse, and coalescing | TBD | TBD | TBD |
+| `mixed_churn` | Routing balance between small and large paths | TBD | TBD | TBD |
 
 ## Future Work
 
