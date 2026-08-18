@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <limits>
 
 extern "C" {
 
@@ -11,6 +13,19 @@ void my_free(void* ptr) noexcept;
 
 namespace memorable {
 
+constexpr std::size_t kSmallSizeClassCount = 8;
+constexpr std::size_t kInvalidSizeClass = std::numeric_limits<std::size_t>::max();
+constexpr std::array<std::size_t, kSmallSizeClassCount> kSmallSizeClasses = {
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+};
+
 struct AllocatorStats {
   std::size_t mapped_bytes;
   std::size_t bump_offset;
@@ -18,6 +33,8 @@ struct AllocatorStats {
   std::size_t allocation_count;
 };
 
+std::size_t my_small_size_class_index(std::size_t size) noexcept;
+std::size_t my_small_size_class_block_size(std::size_t class_index) noexcept;
 AllocatorStats my_allocator_stats() noexcept;
 void my_allocator_reset_for_testing() noexcept;
 

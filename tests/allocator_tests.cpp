@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -79,4 +80,55 @@ TEST_CASE("allocator stats expose baseline arena behavior") {
   REQUIRE(stats.allocation_count == kAllocations);
   REQUIRE(stats.requested_bytes == kAllocations * 24);
   REQUIRE(stats.bump_offset >= kAllocations * 24);
+}
+
+TEST_CASE("small size-class lookup maps requests to doubling classes") {
+  constexpr std::array<std::pair<std::size_t, std::size_t>, 17> cases = {{
+      {1, 0},
+      {15, 0},
+      {16, 0},
+      {17, 1},
+      {32, 1},
+      {33, 2},
+      {64, 2},
+      {65, 3},
+      {128, 3},
+      {129, 4},
+      {256, 4},
+      {257, 5},
+      {512, 5},
+      {513, 6},
+      {1024, 6},
+      {1025, 7},
+      {2048, 7},
+  }};
+
+  for (const auto& [request_size, expected_index] : cases) {
+    REQUIRE(memorable::my_small_size_class_index(request_size) == expected_index);
+    REQUIRE(memorable::my_small_size_class_block_size(expected_index) >= request_size);
+  }
+}
+
+TEST_CASE("small size-class lookup rejects zero and large-object requests") {
+  REQUIRE(memorable::my_small_size_class_index(0) == memorable::kInvalidSizeClass);
+  REQUIRE(memorable::my_small_size_class_index(2049) == memorable::kInvalidSizeClass);
+  REQUIRE(memorable::my_small_size_class_index(1 << 20) == memorable::kInvalidSizeClass);
+}
+
+TEST_CASE("small size-class block sizes are the expected allocator contract") {
+  constexpr std::array<std::size_t, memorable::kSmallSizeClassCount> expected = {
+      16,
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024,
+      2048,
+  };
+
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    REQUIRE(memorable::my_small_size_class_block_size(i) == expected[i]);
+  }
+  REQUIRE(memorable::my_small_size_class_block_size(expected.size()) == 0);
 }

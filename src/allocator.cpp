@@ -1,5 +1,7 @@
 #include "memorable/allocator.h"
 
+#include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <limits>
 #include <mutex>
@@ -15,6 +17,8 @@ namespace {
 
 constexpr std::size_t kAlignment = 16;
 constexpr std::size_t kInitialArenaSize = 64 * 1024 * 1024;
+constexpr std::size_t kMinSmallSizeClass = memorable::kSmallSizeClasses.front();
+constexpr std::size_t kMaxSmallSizeClass = memorable::kSmallSizeClasses.back();
 
 struct BumpArena {
   std::byte* base = nullptr;
@@ -33,6 +37,32 @@ std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
     return 0;
   }
   return (value + mask) & ~mask;
+}
+
+std::size_t next_power_of_two(std::size_t value) noexcept {
+  if (value <= 1) {
+    return 1;
+  }
+
+  value -= 1;
+  for (std::size_t shift = 1; shift < sizeof(std::size_t) * CHAR_BIT; shift <<= 1) {
+    value |= value >> shift;
+  }
+  return value + 1;
+}
+
+std::size_t log2_power_of_two(std::size_t value) noexcept {
+#if defined(__clang__) || defined(__GNUC__)
+  return static_cast<std::size_t>(sizeof(unsigned long long) * CHAR_BIT - 1 -
+                                  __builtin_clzll(static_cast<unsigned long long>(value)));
+#else
+  std::size_t result = 0;
+  while (value > 1) {
+    value >>= 1;
+    result += 1;
+  }
+  return result;
+#endif
 }
 
 void* os_reserve(std::size_t size) noexcept {
@@ -117,6 +147,23 @@ extern "C" void my_free(void* ptr) noexcept {
 }
 
 namespace memorable {
+
+std::size_t my_small_size_class_index(std::size_t size) noexcept {
+  if (size == 0 || size > kMaxSmallSizeClass) {
+    return kInvalidSizeClass;
+  }
+
+  const std::size_t effective_size = std::max(size, kMinSmallSizeClass);
+  const std::size_t rounded_size = next_power_of_two(effective_size);
+  return log2_power_of_two(rounded_size) - log2_power_of_two(kMinSmallSizeClass);
+}
+
+std::size_t my_small_size_class_block_size(std::size_t class_index) noexcept {
+  if (class_index >= kSmallSizeClassCount) {
+    return 0;
+  }
+  return kSmallSizeClasses[class_index];
+}
 
 AllocatorStats my_allocator_stats() noexcept {
   std::lock_guard<std::mutex> lock(g_allocator_mutex);
