@@ -19,11 +19,12 @@ Implemented:
 - Large-object boundary tags, address-ordered free-list reuse, splitting, and coalescing.
 - Benchmark-ready stats for live bytes, peak bytes, free bytes, and largest free block.
 - Deterministic benchmark harness comparing Memorable Allocator against system `malloc`.
+- Release benchmark results and tradeoff analysis.
 - Internal implementation split into focused modules for the public facade, small slabs, large blocks, and OS memory mapping.
 
 Planned:
 
-- Resume-grade benchmark runs and result analysis.
+- Shared-library interposition demo for real-program allocator replacement.
 
 ## Architecture
 
@@ -91,7 +92,7 @@ cmake --build build-release
 
 The project is developed on macOS and uses `mmap` on POSIX platforms. A small `VirtualAlloc` path is included for Windows so the code is not unnecessarily tied to macOS, though Windows is not the primary validation target yet.
 
-## Benchmark Plan
+## Benchmark Results
 
 The benchmark harness compares `my_malloc` / `my_free` against system `malloc` / `free` using deterministic allocation/free workloads. Run it from a Release build:
 
@@ -99,13 +100,19 @@ The benchmark harness compares `my_malloc` / `my_free` against system `malloc` /
 ./build-release/memorable_allocator_benchmark --ops 1000000
 ```
 
-The output reports throughput for both allocators and allocator-internal memory metrics for Memorable Allocator. `int_frag%` is computed from peak live requested bytes versus peak live payload capacity; `free_bytes`, `largest_free`, and `largest%` describe the allocator's reusable free memory after the workload is cleaned up.
+The output reports the median throughput across repeated samples for both allocators and allocator-internal memory metrics for Memorable Allocator. `int_frag%` is computed from peak live requested bytes versus peak live payload capacity; `free_bytes`, `largest_free`, and `largest%` describe the allocator's reusable free memory after the workload is cleaned up.
+
+Measured with `./build-release/memorable_allocator_benchmark --ops 1000000` on macOS 15.1.1 arm64 with Apple clang 16.0.0:
 
 | Workload | What it stresses | System malloc ops/sec | Custom allocator ops/sec | Fragmentation notes |
 | --- | --- | ---: | ---: | --- |
-| `small_churn` | Size-class throughput, slab refill, and reuse | TBD | TBD | TBD |
-| `large_churn` | Boundary tags, splitting, free-list reuse, and coalescing | TBD | TBD | TBD |
-| `mixed_churn` | Routing balance between small and large paths | TBD | TBD | TBD |
+| `small_churn` | Size-class throughput, slab refill, and reuse | 21.4M | 23.5M | Custom allocator ran at 110.0% of system malloc with 24.80% internal fragmentation. |
+| `large_churn` | Boundary tags, splitting, free-list reuse, and coalescing | 18.3M | 2.2M | Custom allocator ran at 11.9% of system malloc with 0.04% internal fragmentation and one fully coalesced final free span. |
+| `mixed_churn` | Routing balance between small and large paths | 19.6M | 0.6M | Custom allocator ran at 3.3% of system malloc with 0.58% internal fragmentation; large-list scans dominate this workload. |
+
+The important result is not that this teaching allocator beats libc everywhere. It shows the intended tradeoff clearly: the small-object slab path is fast on fixed-size churn, while the simple global-lock, first-fit large-object path preserves coalescing behavior but loses badly on throughput once many large blocks are in play.
+
+See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the full benchmark methodology, metric definitions, raw result interpretation, and regeneration command.
 
 ## Future Work
 
@@ -114,3 +121,4 @@ The output reports throughput for both allocators and allocator-internal memory 
 - Return mostly empty slabs to the OS.
 - Add `my_calloc` and `my_realloc`.
 - Add allocator interposition for real application experiments.
+- Replace the first-fit large free list with a faster size-indexed structure.

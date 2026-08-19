@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <string>
@@ -20,6 +19,7 @@ enum class AllocatorKind {
 
 struct BenchmarkConfig {
   std::size_t operations = 1'000'000;
+  std::size_t repeats = 5;
   std::size_t small_max_live = 4096;
   std::size_t large_max_live = 512;
   std::size_t mixed_max_live = 2048;
@@ -45,6 +45,18 @@ struct Result {
   double seconds;
   double ops_per_second;
   std::size_t total_requested_bytes;
+  std::size_t peak_live_requested_bytes;
+  std::size_t peak_live_payload_bytes;
+  std::size_t free_payload_bytes;
+  std::size_t largest_free_payload_bytes;
+};
+
+struct WorkloadSummary {
+  std::string workload;
+  std::size_t operations;
+  std::size_t repeats;
+  double system_ops_per_second;
+  double memorable_ops_per_second;
   std::size_t peak_live_requested_bytes;
   std::size_t peak_live_payload_bytes;
   std::size_t free_payload_bytes;
@@ -152,26 +164,71 @@ Result run_workload(AllocatorKind allocator, const Workload& workload, std::size
   return result;
 }
 
-void print_result(const Result& result) {
-  const double internal_fragmentation =
-      result.peak_live_payload_bytes == 0
-          ? 0.0
-          : 100.0 * static_cast<double>(result.peak_live_payload_bytes -
-                                        result.peak_live_requested_bytes) /
-                static_cast<double>(result.peak_live_payload_bytes);
-  const double largest_free_ratio =
-      result.free_payload_bytes == 0
-          ? 0.0
-          : 100.0 * static_cast<double>(result.largest_free_payload_bytes) /
-                static_cast<double>(result.free_payload_bytes);
+Result median_result(std::vector<Result> results) {
+  std::sort(results.begin(), results.end(), [](const Result& left, const Result& right) {
+    return left.ops_per_second < right.ops_per_second;
+  });
+  return results[results.size() / 2];
+}
 
-  std::cout << std::left << std::setw(18) << result.workload << std::setw(16) << result.allocator
-            << std::right << std::setw(12) << result.operations << std::setw(14) << std::fixed
-            << std::setprecision(0) << result.ops_per_second << std::setw(16)
-            << result.peak_live_requested_bytes << std::setw(16)
-            << result.peak_live_payload_bytes << std::setw(14) << std::setprecision(2)
-            << internal_fragmentation << std::setw(16) << result.free_payload_bytes
-            << std::setw(16) << result.largest_free_payload_bytes << std::setw(14)
+WorkloadSummary summarize_workload(const Workload& workload,
+                                   std::size_t operations,
+                                   std::size_t repeats) {
+  std::vector<Result> system_results;
+  std::vector<Result> memorable_results;
+  system_results.reserve(repeats);
+  memorable_results.reserve(repeats);
+
+  for (std::size_t repeat = 0; repeat < repeats; ++repeat) {
+    system_results.push_back(run_workload(AllocatorKind::System, workload, operations));
+    memorable_results.push_back(run_workload(AllocatorKind::Memorable, workload, operations));
+  }
+
+  const Result system = median_result(system_results);
+  const Result memorable = median_result(memorable_results);
+  return WorkloadSummary{
+      workload.name,
+      operations,
+      repeats,
+      system.ops_per_second,
+      memorable.ops_per_second,
+      memorable.peak_live_requested_bytes,
+      memorable.peak_live_payload_bytes,
+      memorable.free_payload_bytes,
+      memorable.largest_free_payload_bytes,
+  };
+}
+
+double percent_of(double numerator, double denominator) {
+  return denominator == 0.0 ? 0.0 : 100.0 * numerator / denominator;
+}
+
+double percent_of(std::size_t numerator, std::size_t denominator) {
+  return denominator == 0 ? 0.0
+                          : 100.0 * static_cast<double>(numerator) /
+                                static_cast<double>(denominator);
+}
+
+void print_summary(const WorkloadSummary& summary) {
+  const double throughput_ratio =
+      percent_of(summary.memorable_ops_per_second, summary.system_ops_per_second);
+  const double internal_fragmentation =
+      summary.peak_live_payload_bytes == 0
+          ? 0.0
+          : percent_of(summary.peak_live_payload_bytes - summary.peak_live_requested_bytes,
+                       summary.peak_live_payload_bytes);
+  const double largest_free_ratio =
+      percent_of(summary.largest_free_payload_bytes, summary.free_payload_bytes);
+
+  std::cout << std::left << std::setw(18) << summary.workload << std::right << std::setw(12)
+            << summary.operations << std::setw(10) << summary.repeats << std::setw(16)
+            << std::fixed << std::setprecision(0) << summary.system_ops_per_second
+            << std::setw(16) << summary.memorable_ops_per_second << std::setw(14)
+            << std::setprecision(1) << throughput_ratio << std::setw(16)
+            << summary.peak_live_requested_bytes << std::setw(16)
+            << summary.peak_live_payload_bytes << std::setw(14) << std::setprecision(2)
+            << internal_fragmentation << std::setw(16) << summary.free_payload_bytes
+            << std::setw(16) << summary.largest_free_payload_bytes << std::setw(14)
             << largest_free_ratio << '\n';
 }
 
@@ -181,6 +238,8 @@ BenchmarkConfig parse_args(int argc, char** argv) {
     const std::string arg = argv[i];
     if (arg == "--ops" && i + 1 < argc) {
       config.operations = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
+    } else if (arg == "--repeats" && i + 1 < argc) {
+      config.repeats = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
     } else if (arg == "--small-max-live" && i + 1 < argc) {
       config.small_max_live = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
     } else if (arg == "--large-max-live" && i + 1 < argc) {
@@ -189,10 +248,15 @@ BenchmarkConfig parse_args(int argc, char** argv) {
       config.mixed_max_live = static_cast<std::size_t>(std::strtoull(argv[++i], nullptr, 10));
     } else {
       std::cerr << "usage: " << argv[0]
-                << " [--ops N] [--small-max-live N] [--large-max-live N]"
+                << " [--ops N] [--repeats N] [--small-max-live N] [--large-max-live N]"
                    " [--mixed-max-live N]\n";
       std::exit(1);
     }
+  }
+  if (config.operations == 0 || config.repeats == 0 || config.small_max_live == 0 ||
+      config.large_max_live == 0 || config.mixed_max_live == 0) {
+    std::cerr << "benchmark arguments must be positive integers\n";
+    std::exit(1);
   }
   return config;
 }
@@ -207,15 +271,15 @@ int main(int argc, char** argv) {
       Workload{"mixed_churn", 1, 16 * 1024, config.mixed_max_live, 0xFEED123u},
   };
 
-  std::cout << std::left << std::setw(18) << "workload" << std::setw(16) << "allocator"
-            << std::right << std::setw(12) << "ops" << std::setw(14) << "ops/sec"
+  std::cout << std::left << std::setw(18) << "workload" << std::right << std::setw(12) << "ops"
+            << std::setw(10) << "repeats" << std::setw(16) << "system_ops/s"
+            << std::setw(16) << "mem_ops/s" << std::setw(14) << "mem_vs_sys%"
             << std::setw(16) << "peak_req" << std::setw(16) << "peak_payload"
             << std::setw(14) << "int_frag%" << std::setw(16) << "free_bytes"
             << std::setw(16) << "largest_free" << std::setw(14) << "largest%"
             << '\n';
 
   for (const Workload& workload : workloads) {
-    print_result(run_workload(AllocatorKind::System, workload, config.operations));
-    print_result(run_workload(AllocatorKind::Memorable, workload, config.operations));
+    print_summary(summarize_workload(workload, config.operations, config.repeats));
   }
 }
