@@ -20,11 +20,12 @@ Implemented:
 - Benchmark-ready stats for live bytes, peak bytes, free bytes, and largest free block.
 - Deterministic benchmark harness comparing Memorable Allocator against system `malloc`.
 - Release benchmark results and tradeoff analysis.
+- Shared-library interposition demo for redirecting standard `malloc` / `free`.
 - Internal implementation split into focused modules for the public facade, small slabs, large blocks, and OS memory mapping.
 
 Planned:
 
-- Shared-library interposition demo for real-program allocator replacement.
+- Hardened arbitrary-binary interposition with `calloc`, `realloc`, and aligned allocation APIs.
 
 ## Architecture
 
@@ -114,11 +115,15 @@ The important result is not that this teaching allocator beats libc everywhere. 
 
 See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for the full benchmark methodology, metric definitions, raw result interpretation, and regeneration command.
 
+## Interposition Demo
+
+The allocator can also be built as a preloadable shared library that redirects standard `malloc` / `free` calls into `my_malloc` / `my_free` for a small demo program. See [docs/INTERPOSITION.md](docs/INTERPOSITION.md) for macOS `DYLD_INSERT_LIBRARIES` and Linux `LD_PRELOAD` commands.
+
 ## Future Work
 
 - Replace doubling classes with denser jemalloc-style classes to reduce internal fragmentation.
 - Add thread-local caches to reduce lock contention.
 - Return mostly empty slabs to the OS.
 - Add `my_calloc` and `my_realloc`.
-- Add allocator interposition for real application experiments.
+- Add `calloc`, `realloc`, and aligned allocation support to the interposition library.
 - Replace the first-fit large free list with a faster size-indexed structure.
